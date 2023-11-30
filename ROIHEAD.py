@@ -39,13 +39,13 @@ def roi_align_3d(features, proposals, output_size=[4, 4, 4], downsample_rate=16.
 
 
 class ROIHead3D(nn.Module):
-    def __init__(self, mode, n_class=7, output_size=[4, 4, 4], downsample_rate=16.0):
+    def __init__(self, mode, n_class=7, output_size=[4, 4, 4], downsample_rate=16):
         """
         init:
         - mode: "train" or "val"
         - n_class: 7
         - output_size: [4, 4, 4]
-        - downsample_rate: 16.0
+        - downsample_rate: 16
         """
         super(ROIHead3D, self).__init__()
         self.mode = mode
@@ -53,15 +53,10 @@ class ROIHead3D(nn.Module):
         self.output_size = output_size
         self.downsample_rate = downsample_rate
 
-        self.fcs = nn.Sequential(
-            nn.Linear(256 * 4 * 4 * 4, 1024), 
-            nn.ReLU(), 
-            nn.Linear(1024, 1024), 
-            nn.ReLU()
-        )
+        self.fcs = nn.Sequential(nn.Linear(256 * 4 * 4 * 4, 4096), nn.ReLU(), nn.Linear(4096, 4096), nn.ReLU())
 
-        self.cls_layer = nn.Linear(1024, n_class)
-        self.reg_layer = nn.Linear(1024, n_class * 6)
+        self.cls_layer = nn.Linear(4096, n_class)
+        self.reg_layer = nn.Linear(4096, n_class * 6)
         self.softmax = nn.Softmax(dim=-1)
 
         # 初始化卷積層的權重和偏差
@@ -81,33 +76,38 @@ class ROIHead3D(nn.Module):
         # 　　（4）对于分类问题,直接利用交叉熵损失. 而对于位置的回归损失,一样采用Smooth_L1Loss, 只不过只对正样本计算损失.而且是只对正样本中的这个类别4个参数计算损失。
         # """
 
-        # ROI align
-        rois = self.roi_align_3d(x, proposals, self.output_size, self.downsample_rate)
-        rois = rois.view(rois.size(0), -1)
-        rois = self.fcs(rois)
-        cls_preds = self.cls_layer(rois)  # [2048, n_class]
-        cls_preds = self.softmax(cls_preds)
-        reg_preds = rearrange(
-            self.reg_layer(rois), "B (N P) -> B N P", N=self.n_class, P=6
-        )  # [2048, 12] => [2048, 2, 6]
-
         # 訓練分支
         if self.mode == "train":
-            keep_index, roi_class, pos_index, roi_bbox_targets = create_anchor_target(proposals, gt_box)
-            print(keep_index.size(), roi_class.size(), pos_index.size(), roi_bbox_targets.size())
-            # torch.Size([256]) torch.Size([256, 2]) torch.Size([128]) torch.Size([128, 6])
-            roi_class_logits = cls_preds[keep_index]
-            roi_bbox_preds = reg_preds[pos_index]
-            print(roi_class_logits.size())
-            print(roi_bbox_preds.size())
-            # TODO: NEED FIXED!!
-            roi_class_loss, roi_bbox_loss = compute_rpn_loss(
-                roi_class_logits, roi_class, roi_bbox_preds, roi_bbox_targets
+            keep_index, roi_cls_labels, pos_index, roi_pos_box = create_anchor_target(
+                proposals, gt_box, pos_ratio=0.25, n_sample=128, n_class=self.n_class
             )
-            print("loss", roi_class_loss.item(), roi_bbox_loss.item())
-        else:
-            roi_class_loss, roi_bbox_loss = None, None
+            print(keep_index.size(), roi_cls_labels.size(), pos_index.size(), roi_pos_box.size())
+            # torch.Size([128]) torch.Size([128, 7]) torch.Size([32]) torch.Size([32, 6])
 
+            # 保留128個
+            all_proposals = proposals[keep_index]
+            pos_proposals = proposals[pos_index]
+
+        # ROI align
+        rois = self.roi_align_3d(x, all_proposals, self.output_size, self.downsample_rate)
+        rois = rois.view(rois.size(0), -1)
+        rois = self.fcs(rois)
+        cls_preds = self.cls_layer(rois)  # [128, n_class]
+        cls_preds = self.softmax(cls_preds)
+        reg_preds = rearrange(self.reg_layer(rois), "B (N P) -> B N P", N=self.n_class, P=6)  # [128, 42] => [128, 7, 6]
+
+        # 座標加上回歸並限制邊界
+        proposals_shift = pos_proposals.clone()  # 創建錨點的副本
+        # 使用argmax找出每個框對應的類別index
+        cls_indices = torch.argmax(roi_cls_labels[:len(pos_index)], dim=1)
+        # 使用這些index從reg_preds中選取對應的偏移
+        offsets = reg_preds[torch.arange(32), cls_indices]
+        proposals_shifted = proposals_shift + offsets
+        proposals_shifted = proposals_shifted.clamp(min=0, max=256)
+        roi_reg_shift = get_reg_shift(proposals_shifted, roi_pos_box)
+
+        roi_class_loss, roi_bbox_loss = compute_loss(cls_preds, roi_cls_labels, offsets, roi_reg_shift)
+        print("loss", roi_class_loss.item(), roi_bbox_loss.item())
         # NMS again? 過濾信心過小?
 
         return cls_preds, reg_preds, roi_class_loss, roi_bbox_loss
@@ -234,9 +234,9 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     x = torch.randn(1, 256, 16, 16, 16).cuda()
     proposals = (
-        torch.tensor([[52, 52, 52, 53, 53, 53], [1, 1, 1, 255, 255, 255]]).cuda().repeat(1024, 1)
+        torch.tensor([[50, 50, 50, 60, 60, 60], [60, 60, 60, 70, 70, 70]]).cuda().repeat(1024, 1)
     )  # example proposals
-    gt_box = torch.tensor([[51, 51, 51, 52, 52, 52]]).to(device)
+    gt_box = torch.tensor([[52, 52, 52, 60, 60, 60]]).to(device)
     roi = ROIHead3D("train").to(device)
     ans = roi(x, proposals, gt_box)
     exit()

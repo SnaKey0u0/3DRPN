@@ -38,7 +38,7 @@ def iou_broadcast(boxes1, boxes2):
     return iou
 
 
-def create_anchor_target(anchors, gt_boxes, pos_ratio=0.5, n_sample=256):
+def create_anchor_target(anchors, gt_boxes, pos_ratio=0.5, n_sample=256, n_class=2):
     """
     input:
     - anchors: [N, 6]
@@ -48,13 +48,13 @@ def create_anchor_target(anchors, gt_boxes, pos_ratio=0.5, n_sample=256):
 
     output:
     - keep_index: [n_sample], 代表選取的anchors index, 包含正負樣本
-    - labels: [n_sample, 2], one_hot_label
-    - pos_index: [0~n_sample/2], 只有正樣本的index
-    - rpn_bbox_targets: [len(pos_index), 6]，正樣本錨點框的真實偏移量
+    - labels: [n_sample, n_class], one_hot_label, rpn是2, roi是6+1
+    - pos_index: [n_sample*pos_ratio], 只有正樣本的index
+    - pos_gt_boxes:  [n_sample*pos_ratio, 6], 正樣本匹配到iou較大的gt_box (M的其中之一)
     """
     ious = iou_broadcast(anchors, gt_boxes)
 
-    # 一次性計算 gt_max_ious 和 gt_argmax_ious
+    # 找iou最大的那個框
     gt_max_ious, gt_argmax_ious = ious.max(dim=1)
 
     # 隨機選擇正樣本(該anchor的iou>0)，正樣本不足則可能少於128
@@ -70,12 +70,12 @@ def create_anchor_target(anchors, gt_boxes, pos_ratio=0.5, n_sample=256):
     # 回傳一個形狀為[256,6]形狀的anchors供RPN計算loss和訓練
     keep_index = torch.cat([pos_index, neg_index])
     labels = torch.cat([pos_label, neg_label])
-    labels = F.one_hot(labels, num_classes=2)
+    labels = F.one_hot(labels, num_classes=n_class) # TODO: n_class雖然是7，但是值只有0和1
 
     # 只對正樣本計算錨點框的真實偏移量
-    rpn_bbox_targets = get_reg_shift(anchors[pos_index], gt_boxes[gt_argmax_ious[pos_index]])
+    # rpn_bbox_targets = get_reg_shift(anchors[pos_index], gt_boxes[gt_argmax_ious[pos_index]])
 
-    return keep_index, labels, pos_index, rpn_bbox_targets
+    return keep_index, labels, pos_index, gt_boxes[gt_argmax_ious[pos_index]]
 
 
 def get_reg_shift(anchors, gt_boxes):
@@ -103,13 +103,13 @@ def get_reg_shift(anchors, gt_boxes):
     return targets
 
 
-def compute_rpn_loss(rpn_class_logits, rpn_class, rpn_bbox_preds, rpn_bbox_targets):
+def compute_loss(rpn_class_logits, rpn_class, rpn_bbox_preds, rpn_bbox_targets):
     """
     input:
     - rpn_class_logits: [N, 2], RPN預測的錨點框分類得分
     - rpn_class: [N, 2], 錨點框的真實標籤(one-hot編碼)
-    - rpn_bbox_preds: [N, 4], RPN預測的錨點框偏移量
-    - rpn_bbox_targets: [N, 4], 錨點框的真實偏移量
+    - rpn_bbox_preds: [N, 6], RPN預測的錨點框偏移量
+    - rpn_bbox_targets: [N, 6], 錨點框的真實偏移量
 
     output:
     - rpn_class_loss

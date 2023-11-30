@@ -54,20 +54,21 @@ class RPN3D(nn.Module):
         reg_preds = rearrange(self.reg_layer(x), "B (K N) H W D -> (B K H W D) N", K=9, N=6)  # [36864, 6]
 
         # 座標加上回歸並限制邊界
-        anchors_shifted = self.anchors.clone()  # 創建錨點的副本
-        anchors_shifted = anchors_shifted + reg_preds
+        anchors_shift = self.anchors.clone()  # 創建錨點的副本
+        anchors_shifted = anchors_shift + reg_preds
         anchors_shifted = anchors_shifted.clamp(min=0, max=256)
 
         # 從上萬個anchors挑128正樣本128負樣本計算loss值
         # TODO rpn_bbox_loss值可能會很大，因為判定正樣本的 iou threshold 很寬鬆
         if self.mode == "train":
-            keep_index, rpn_class, pos_index, rpn_bbox_targets = create_anchor_target(anchors_shifted, gt_box)
-            rpn_class_logits = cls_preds[keep_index]
-            rpn_bbox_preds = reg_preds[pos_index]
-            rpn_class_loss, rpn_bbox_loss = compute_rpn_loss(rpn_class_logits, rpn_class, rpn_bbox_preds, rpn_bbox_targets)
-            print("loss", rpn_class_loss.item(), rpn_bbox_loss.item())
+            keep_index, rpn_class_labels, pos_index, rpn_pos_box = create_anchor_target(anchors_shifted, gt_box)
+            rpn_cls_preds = cls_preds[keep_index]
+            rpn_reg_preds = reg_preds[pos_index]
+            rpn_reg_shift = get_reg_shift(anchors_shifted[pos_index], rpn_pos_box)
+            rpn_cls_loss, rpn_reg_loss = compute_loss(rpn_cls_preds, rpn_class_labels, rpn_reg_preds, rpn_reg_shift)
+            print("loss", rpn_cls_loss.item(), rpn_reg_loss.item())
         else:
-            rpn_class_loss, rpn_bbox_loss = None, None
+            rpn_cls_loss, rpn_reg_loss = None, None
 
         # 從上萬個anchors挑信心分數高的k個
         objectness = cls_preds[..., 1]  # 假設物體的類別索引為 1 => [36864]
@@ -80,7 +81,7 @@ class RPN3D(nn.Module):
 
         # TODO: 可以再使用topk繼續縮小範圍
 
-        return proposals, scores, rpn_class_loss, rpn_bbox_loss
+        return proposals, scores, rpn_cls_loss, rpn_reg_loss
 
     def _initialize_weights(self):
         for m in self.modules():
