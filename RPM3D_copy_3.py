@@ -133,7 +133,7 @@ class RPN3D(nn.Module):
 
         # Concatenate all the anchors into a single tensor
         anchors = torch.stack(anchors, dim=0)
-        return anchors.unsqueeze(0).view(-1, 6)
+        return anchors.view(-1, 6)
 
     def nms_3D(self, proposals, scores, iou_threshold):
         # 根據信心分數排序

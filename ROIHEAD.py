@@ -39,7 +39,7 @@ def roi_align_3d(features, proposals, output_size=[4, 4, 4], downsample_rate=16.
 
 
 class ROIHead3D(nn.Module):
-    def __init__(self, mode, n_class=2, output_size=[4, 4, 4], downsample_rate=16.0):
+    def __init__(self, mode, n_class=7, output_size=[4, 4, 4], downsample_rate=16.0):
         """
         init:
         - mode: "train" or "val"
@@ -53,9 +53,16 @@ class ROIHead3D(nn.Module):
         self.output_size = output_size
         self.downsample_rate = downsample_rate
 
-        self.fc = nn.Linear(256 * 4 * 4 * 4, 1024)
+        self.fcs = nn.Sequential(
+            nn.Linear(256 * 4 * 4 * 4, 1024), 
+            nn.ReLU(), 
+            nn.Linear(1024, 1024), 
+            nn.ReLU()
+        )
+
         self.cls_layer = nn.Linear(1024, n_class)
         self.reg_layer = nn.Linear(1024, n_class * 6)
+        self.softmax = nn.Softmax(dim=-1)
 
         # 初始化卷積層的權重和偏差
         self._initialize_weights()
@@ -77,9 +84,12 @@ class ROIHead3D(nn.Module):
         # ROI align
         rois = self.roi_align_3d(x, proposals, self.output_size, self.downsample_rate)
         rois = rois.view(rois.size(0), -1)
-        rois = self.fc(rois)
+        rois = self.fcs(rois)
         cls_preds = self.cls_layer(rois)  # [2048, n_class]
-        reg_preds = rearrange(self.reg_layer(rois), "B (N P) -> B N P", N=self.n_class, P=6)  # [2048, 12] => [2048, 2, 6]
+        cls_preds = self.softmax(cls_preds)
+        reg_preds = rearrange(
+            self.reg_layer(rois), "B (N P) -> B N P", N=self.n_class, P=6
+        )  # [2048, 12] => [2048, 2, 6]
 
         # 訓練分支
         if self.mode == "train":
@@ -91,7 +101,9 @@ class ROIHead3D(nn.Module):
             print(roi_class_logits.size())
             print(roi_bbox_preds.size())
             # TODO: NEED FIXED!!
-            roi_class_loss, roi_bbox_loss = compute_rpn_loss(roi_class_logits, roi_class, roi_bbox_preds, roi_bbox_targets)
+            roi_class_loss, roi_bbox_loss = compute_rpn_loss(
+                roi_class_logits, roi_class, roi_bbox_preds, roi_bbox_targets
+            )
             print("loss", roi_class_loss.item(), roi_bbox_loss.item())
         else:
             roi_class_loss, roi_bbox_loss = None, None
