@@ -5,39 +5,6 @@ from utils import *
 from einops import rearrange
 
 
-def roi_align_3d(features, proposals, output_size=[4, 4, 4], downsample_rate=16.0):
-    """
-    Args:
-        features (Tensor[N, C, H, W, D]): input feature map.
-        proposals (Tensor[K, 6]): bounding boxes. First column is the index of the feature map,
-            followed by 3D coordinates (x1, y1, z1, x2, y2, z2).
-        output_size (tuple): size of the output after the cropping is performed, as (H, W, D).
-        downsample_rate (float): downsampleing rate of the feature map.
-    Returns:
-        output (Tensor[K, C, H, W, D]): The cropped and resized RoI Align feature maps.
-    TODO : for loop是否可用grid_sample 加速?
-    """
-    proposals = proposals.float()
-    proposals /= downsample_rate
-
-    pre_output = []
-    for proposal in proposals:
-        start_x = torch.clamp(torch.round(proposal[0]), 0, features.shape[2]).long()
-        start_y = torch.clamp(torch.round(proposal[1]), 0, features.shape[3]).long()
-        start_z = torch.clamp(torch.round(proposal[2]), 0, features.shape[4]).long()
-        end_x = torch.clamp(torch.round(proposal[3]), start_x + 1, features.shape[2]).long()
-        end_y = torch.clamp(torch.round(proposal[4]), start_y + 1, features.shape[3]).long()
-        end_z = torch.clamp(torch.round(proposal[5]), start_z + 1, features.shape[4]).long()
-
-        region = features[..., start_x:end_x, start_y:end_y, start_z:end_z]
-        region = F.interpolate(region, size=output_size, mode="trilinear", align_corners=False)
-        pre_output.append(region)
-
-    output = torch.cat(pre_output, dim=0)
-
-    return output
-
-
 class ROIHead3D(nn.Module):
     def __init__(self, mode, n_class=7, output_size=[4, 4, 4], downsample_rate=16):
         """
@@ -81,8 +48,6 @@ class ROIHead3D(nn.Module):
             keep_index, roi_cls_labels, pos_index, roi_pos_box = create_anchor_target(
                 proposals, gt_box, pos_ratio=0.25, n_sample=128, n_class=self.n_class
             )
-            print(keep_index.size(), roi_cls_labels.size(), pos_index.size(), roi_pos_box.size())
-            # torch.Size([128]) torch.Size([128, 7]) torch.Size([32]) torch.Size([32, 6])
 
             # 保留128個
             all_proposals = proposals[keep_index]
@@ -99,15 +64,16 @@ class ROIHead3D(nn.Module):
         # 座標加上回歸並限制邊界
         proposals_shift = pos_proposals.clone()  # 創建錨點的副本
         # 使用argmax找出每個框對應的類別index
-        cls_indices = torch.argmax(roi_cls_labels[:len(pos_index)], dim=1)
+        cls_indices = torch.argmax(roi_cls_labels[: len(pos_index)], dim=1)
         # 使用這些index從reg_preds中選取對應的偏移
-        offsets = reg_preds[torch.arange(32), cls_indices]
+        offsets = reg_preds[torch.arange(len(pos_index)), cls_indices]
         proposals_shifted = proposals_shift + offsets
-        proposals_shifted = proposals_shifted.clamp(min=0, max=256)
+        proposals_shifted = proposals_shifted.clamp(min=0, max=255)
         roi_reg_shift = get_reg_shift(proposals_shifted, roi_pos_box)
 
-        roi_class_loss, roi_bbox_loss = compute_loss(cls_preds, roi_cls_labels, offsets, roi_reg_shift)
-        print("loss", roi_class_loss.item(), roi_bbox_loss.item())
+        roi_class_loss, roi_bbox_loss = compute_loss(cls_preds, roi_cls_labels, offsets, roi_reg_shift) # TODO roi_reg_shift錯，應該要原box跟gt box
+        # print("loss", roi_class_loss.item(), roi_bbox_loss.item())
+        
         # NMS again? 過濾信心過小?
 
         return cls_preds, reg_preds, roi_class_loss, roi_bbox_loss
@@ -152,89 +118,11 @@ class ROIHead3D(nn.Module):
         return output
 
 
-# def iou_broadcast(boxes1, boxes2):
-#     """
-#     Compute the Intersection-Over-Union of two sets of boxes.
-#     Boxes are expected to be in the format [x1, y1, z1, x2, y2, z2]
-#     boxes1=[N,6], boxes2=[M,6], boxes2 is ground truth boxes
-#     return shape = [N, M]
-#     """
-#     # Reshape boxes1 and boxes2 to allow broadcasting
-#     boxes1 = boxes1.view(-1, 1, 6)
-#     boxes2 = boxes2.view(1, -1, 6)
-#     # Compute the coordinates of the intersection boxes
-#     x1 = torch.max(boxes1[..., 0], boxes2[..., 0])  # 都是[36864]=9*16*16*16
-#     y1 = torch.max(boxes1[..., 1], boxes2[..., 1])
-#     z1 = torch.max(boxes1[..., 2], boxes2[..., 2])
-#     x2 = torch.min(boxes1[..., 3], boxes2[..., 3])
-#     y2 = torch.min(boxes1[..., 4], boxes2[..., 4])
-#     z2 = torch.min(boxes1[..., 5], boxes2[..., 5])
-
-#     # Compute the volume of the intersection boxes
-#     intersection = torch.clamp(x2 - x1, min=0) * torch.clamp(y2 - y1, min=0) * torch.clamp(z2 - z1, min=0)
-
-#     # Compute the volume of each box
-#     vol1 = (boxes1[..., 3] - boxes1[..., 0]) * (boxes1[..., 4] - boxes1[..., 1]) * (boxes1[..., 5] - boxes1[..., 2])
-#     vol2 = (boxes2[..., 3] - boxes2[..., 0]) * (boxes2[..., 4] - boxes2[..., 1]) * (boxes2[..., 5] - boxes2[..., 2])
-#     # Compute the Intersection-Over-Union
-#     iou = intersection / (vol1 + vol2 - intersection)
-
-#     return iou
-
-
-# def select_samples(anchors, gt_boxes, pos_iou_threshold=0.7, neg_iou_threshold=0.3, num_samples=256, pos_ratio=0.5):
-#     """
-#     anchors = [N, 6]
-#     gt_boxes = [M, 6]
-#     樣本的數量不超過 num_samples 的 pos_ratio
-#     """
-#     # Compute IoU between anchors and gt_boxes
-#     iou = iou_broadcast(anchors, gt_boxes)
-
-#     # Initialize labels with -1
-#     labels = torch.full((anchors.shape[0],), -1, dtype=torch.long, device=anchors.device)
-
-#     # Assign positive labels
-#     pos_mask = iou.max(axis=1).values >= pos_iou_threshold
-#     labels[pos_mask] = 1
-
-#     # Assign negative labels
-#     neg_mask = iou.max(axis=1).values < neg_iou_threshold
-#     labels[neg_mask] = 0
-
-#     # Ensure that we have `num_samples` samples
-#     num_pos = int(pos_ratio * num_samples)
-#     pos_indices = torch.where(labels == 1)[0]
-#     if len(pos_indices) > num_pos:
-#         disable_indices = torch.randperm(len(pos_indices))[: len(pos_indices) - num_pos]
-#         labels[pos_indices[disable_indices]] = -1
-
-#     num_neg = num_samples - torch.sum(labels == 1)
-#     neg_indices = torch.where(labels == 0)[0]
-#     if len(neg_indices) > num_neg:
-#         disable_indices = torch.randperm(len(neg_indices))[: len(neg_indices) - num_neg]
-#         labels[neg_indices[disable_indices]] = -1
-
-#     return labels
-
-
-# # 假設我們有 4 個錨點框和 2 個真實邊界框
-# anchors = torch.tensor(
-#     [[0, 0, 0, 1, 1, 1], [0.5, 0.5, 0.5, 1.5, 1.5, 1.5], [1, 1, 1, 2, 2, 2], [1.5, 1.5, 1.5, 2.5, 2.5, 2.5]]
-# ).repeat(100,1)
-
-# gt_boxes = torch.tensor([[0, 0, 0, 1, 1, 1], [1, 1, 1, 2, 2, 2]])
-
-# # 計算 IoU 並選取正負樣本
-# labels = select_samples(anchors, gt_boxes)
-
-# print(labels)
-
 if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     x = torch.randn(1, 256, 16, 16, 16).cuda()
     proposals = (
-        torch.tensor([[50, 50, 50, 60, 60, 60], [60, 60, 60, 70, 70, 70]]).cuda().repeat(1024, 1)
+        torch.tensor([[52, 52, 52, 60, 60, 60], [60, 60, 60, 70, 70, 70]]).cuda().repeat(1024, 1)
     )  # example proposals
     gt_box = torch.tensor([[52, 52, 52, 60, 60, 60]]).to(device)
     roi = ROIHead3D("train").to(device)

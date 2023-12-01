@@ -40,7 +40,7 @@ class RPN3D(nn.Module):
         """
         input:
         - x=[1,256,16,16,16]
-        - gt_boxes=[M,6]
+        - gt_box=[M,6]
 
         output:
         - proposals=[N,6]
@@ -56,17 +56,17 @@ class RPN3D(nn.Module):
         # 座標加上回歸並限制邊界
         anchors_shift = self.anchors.clone()  # 創建錨點的副本
         anchors_shifted = anchors_shift + reg_preds
-        anchors_shifted = anchors_shifted.clamp(min=0, max=256)
+        anchors_shifted = anchors_shifted.clamp(min=0, max=255)
 
         # 從上萬個anchors挑128正樣本128負樣本計算loss值
         # TODO rpn_bbox_loss值可能會很大，因為判定正樣本的 iou threshold 很寬鬆
         if self.mode == "train":
             keep_index, rpn_class_labels, pos_index, rpn_pos_box = create_anchor_target(anchors_shifted, gt_box)
-            rpn_cls_preds = cls_preds[keep_index]
-            rpn_reg_preds = reg_preds[pos_index]
+            rpn_cls_preds = cls_preds[keep_index] # 選出256樣本的信心分數
+            rpn_reg_preds = reg_preds[pos_index] # 只拿出正樣本的
             rpn_reg_shift = get_reg_shift(anchors_shifted[pos_index], rpn_pos_box)
-            rpn_cls_loss, rpn_reg_loss = compute_loss(rpn_cls_preds, rpn_class_labels, rpn_reg_preds, rpn_reg_shift)
-            print("loss", rpn_cls_loss.item(), rpn_reg_loss.item())
+            rpn_cls_loss, rpn_reg_loss = compute_loss(rpn_cls_preds, rpn_class_labels, rpn_reg_preds, rpn_reg_shift) # TODO rpn_reg_shift錯，應該要原box跟gt box
+            # print("loss", rpn_cls_loss.item(), rpn_reg_loss.item())
         else:
             rpn_cls_loss, rpn_reg_loss = None, None
 
@@ -81,7 +81,7 @@ class RPN3D(nn.Module):
 
         # TODO: 可以再使用topk繼續縮小範圍
 
-        return proposals, scores, rpn_cls_loss, rpn_reg_loss
+        return proposals, rpn_cls_loss, rpn_reg_loss
 
     def _initialize_weights(self):
         for m in self.modules():
@@ -137,6 +137,10 @@ class RPN3D(nn.Module):
         return anchors.view(-1, 6)
 
     def nms_3D(self, proposals, scores, iou_threshold):
+        """
+        消除重複的檢測框，只保留最具代表性（即得分最高）的檢測框
+        """
+        
         # 根據信心分數排序
         _, indices = scores.sort(descending=True)
         proposals = proposals[indices]
@@ -147,7 +151,7 @@ class RPN3D(nn.Module):
         # NMS
         keep = []
         while indices.numel() > 0:
-            i = indices[0]  # 選擇當前最大的信心分數
+            i = indices[0].item()  # 選擇當前最大的信心分數
             keep.append(i)
 
             if indices.numel() == 1:
@@ -164,24 +168,3 @@ if __name__ == "__main__":
     feature = torch.rand(1, 256, 16, 16, 16).to(device)
     gt_box = torch.tensor([[52, 52, 52, 60, 60, 60]]).to(device)
     proposals, scores, rpn_class_loss, rpn_bbox_loss = rpn(feature, gt_box)
-    print()
-
-    # # Compute the classification loss
-    # cls_loss = F.cross_entropy(final_scores, gt_labels)
-
-    # # Compute the regression loss
-    # reg_loss = F.smooth_l1_loss(final_anchors, gt_boxes)
-
-    # =================================================================
-    # import torch
-    # from torchvision.ops import roi_pool
-
-    # # 假設你已經有了一個特徵圖和一些RoIs
-    # features = torch.randn(1, 512, 7, 7)  # 特徵圖，形狀為(批次大小, 通道數, 高, 寬)
-    # rois = torch.tensor([[0.0, 52.0, 52.0, 60.0, 60.0], [0.0, 50.0, 50.0, 60.0, 60.0]])  # RoIs，形狀為(N, 5)
-
-    # # 使用roi_pool進行ROI Pooling
-    # output = roi_pool(features, rois, output_size=(7, 7))
-    # print(output.size())
-
-    # 現在，output是一個形狀為(N, 512, 7, 7)的張量，其中N是RoIs的數量

@@ -38,13 +38,14 @@ def iou_broadcast(boxes1, boxes2):
     return iou
 
 
-def create_anchor_target(anchors, gt_boxes, pos_ratio=0.5, n_sample=256, n_class=2):
+def create_anchor_target(anchors, gt_boxes, pos_ratio=0.5, n_sample=256, n_class=2, threshold=0):
     """
     input:
     - anchors: [N, 6]
     - gt_boxes: [M, 6]
     - pos_ratio=0.5: 正樣本比例, 若正樣本不足則剩下用負樣本補齊
     - n_sample=256: 最後選取的數目
+    - threshold=0: 選擇iou的門檻
 
     output:
     - keep_index: [n_sample], 代表選取的anchors index, 包含正負樣本
@@ -58,12 +59,12 @@ def create_anchor_target(anchors, gt_boxes, pos_ratio=0.5, n_sample=256, n_class
     gt_max_ious, gt_argmax_ious = ious.max(dim=1)
 
     # 隨機選擇正樣本(該anchor的iou>0)，正樣本不足則可能少於128
-    pos_index = torch.where(gt_max_ious > 0)[0]
+    pos_index = torch.where(gt_max_ious > threshold)[0]
     pos_index = pos_index[torch.randperm(pos_index.numel())[: min(int(n_sample * pos_ratio), len(pos_index))]]
-    pos_label = torch.ones_like(pos_index)
+    pos_label = torch.full_like(pos_index, 1)
 
     # 隨機選擇負樣本直到256個(該anchor的iou==0)
-    neg_index = torch.where(gt_max_ious == 0)[0]
+    neg_index = torch.where(gt_max_ious <= threshold)[0]
     neg_index = neg_index[torch.randperm(neg_index.numel())[: n_sample - len(pos_index)]]
     neg_label = torch.zeros_like(neg_index)
 
@@ -103,32 +104,32 @@ def get_reg_shift(anchors, gt_boxes):
     return targets
 
 
-def compute_loss(rpn_class_logits, rpn_class, rpn_bbox_preds, rpn_bbox_targets):
+def compute_loss(cls_preds, class_labels, reg_preds, reg_shift):
     """
     input:
-    - rpn_class_logits: [N, 2], RPN預測的錨點框分類得分
-    - rpn_class: [N, 2], 錨點框的真實標籤(one-hot編碼)
-    - rpn_bbox_preds: [N, 6], RPN預測的錨點框偏移量
-    - rpn_bbox_targets: [N, 6], 錨點框的真實偏移量
+    - class_logits: [N, 2], 預測的anchor分類得分
+    - class_labels: [N, 2], anchor的真實標籤(one-hot編碼)
+    - reg_preds: [N, 6], 預測的anchor偏移量
+    - reg_shift: [N, 6], anchor的真實偏移量
 
     output:
-    - rpn_class_loss
-    - rpn_bbox_loss
+    - class_loss
+    - bbox_loss
     """
 
     # 計算分類損失
-    rpn_class_loss = nn.BCEWithLogitsLoss()(rpn_class_logits, rpn_class.float())
+    class_loss = nn.BCEWithLogitsLoss()(cls_preds, class_labels.float())
 
     # 只在正樣本上計算迴歸損失
-    pos_indices = torch.where(rpn_class[:, 1] == 1)[0]
+    pos_indices = torch.where(class_labels[:, 1] == 1)[0] # TODO: 正樣本可能不一定只有class_labels[:, 1]
     if pos_indices.numel() > 0:
-        rpn_bbox_preds_pos = rpn_bbox_preds[pos_indices]
-        rpn_bbox_targets_pos = rpn_bbox_targets[pos_indices]
-        rpn_bbox_loss = nn.SmoothL1Loss()(rpn_bbox_preds_pos, rpn_bbox_targets_pos)
+        bbox_preds_pos = reg_preds[pos_indices]
+        bbox_targets_pos = reg_shift[pos_indices]
+        bbox_loss = nn.SmoothL1Loss()(bbox_preds_pos, bbox_targets_pos)
     else:
-        rpn_bbox_loss = torch.tensor(0).float().to(rpn_class_logits.device)
+        bbox_loss = torch.tensor(0).float().to(cls_preds.device)
 
-    return rpn_class_loss, rpn_bbox_loss
+    return class_loss, bbox_loss
 
 
 # def nms_3d(self, boxes, scores, iou_threshold=0.5):
